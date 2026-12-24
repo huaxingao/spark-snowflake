@@ -17,8 +17,9 @@
 package net.snowflake.spark.snowflake.v2
 
 import java.sql.{Date, Timestamp}
+import java.time.Instant
 
-import net.snowflake.spark.snowflake.{DefaultSnowflakeWriter, Parameters}
+import net.snowflake.spark.snowflake.{Conversions, Parameters}
 import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake.io.SupportedFormat
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
@@ -29,7 +30,7 @@ import org.apache.spark.sql.types._
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
-/** The DSv2 writer must produce the same upload lines as the DSv1 writer. */
+/** The upload lines of the DSv2 writer, as the connector has always written them. */
 class SnowflakeDataWriterSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private var spark: SparkSession = _
@@ -57,12 +58,15 @@ class SnowflakeDataWriterSuite extends AnyFunSuite with BeforeAndAfterAll {
     StructField("TAGS", ArrayType(StringType)),
     StructField("FLAG", BooleanType)))
 
+  private val ts = Timestamp.from(Instant.parse("2025-12-01T10:11:12.345Z"))
+  private val epoch = Timestamp.from(Instant.EPOCH)
+
   private val rows = Seq(
-    Row(1, "plain", BigDecimal("1.50").bigDecimal, Timestamp.valueOf("2025-12-01 10:11:12.345"),
+    Row(1, "plain", BigDecimal("1.50").bigDecimal, ts,
       Date.valueOf("2025-12-01"), Array[Byte](1, 2, 3), Seq("a", "b"), true),
     Row(2, "pipe | \"quote\"\nnewline", null, null, null, null, null, null),
     Row(null, "  trim me  ", BigDecimal("-0.01").bigDecimal,
-      Timestamp.valueOf("1970-01-01 00:00:00"), Date.valueOf("1970-01-01"), Array[Byte](),
+      epoch, Date.valueOf("1970-01-01"), Array[Byte](),
       Seq.empty[String], false))
 
   private def params(extra: (String, String)*): MergedParameters =
@@ -70,43 +74,55 @@ class SnowflakeDataWriterSuite extends AnyFunSuite with BeforeAndAfterAll {
       Map("sfurl" -> "acct.snowflakecomputing.com:443", "sfuser" -> "u", "sfpassword" -> "p",
         "dbtable" -> "T") ++ extra)
 
-  private def compare(format: SupportedFormat, p: MergedParameters): Unit = {
-    val df = spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)
-    val v1 = DefaultSnowflakeWriter.dataFrameToRDD(spark.sqlContext, df, p, format)._1
-      .collect().toSeq
-
-    val toRow = CatalystTypeConverters.createToScalaConverter(schema)
+  private def lines(format: SupportedFormat, p: MergedParameters, s: StructType): Seq[Any] = {
+    val df = spark.createDataFrame(
+      spark.sparkContext.parallelize(rows.map(r => Row.fromSeq(s.fieldNames.map(n =>
+        r.get(schema.fieldIndex(n)))))), s)
+    val toRow = CatalystTypeConverters.createToScalaConverter(s)
     val json = if (format == SupportedFormat.JSON) {
       Some(new SnowflakeV2SparkUtils.JsonRowWriter(
-        DefaultSnowflakeWriter.prepareSchemaForJson(schema), "UTC"))
+        SnowflakeWriteFormat.prepareSchemaForJson(s), "UTC"))
     } else {
       None
     }
-    val convert = SnowflakeDataWriter.converter(format, schema, p, json)
-    val v2 = df.queryExecution.toRdd.map(_.copy()).collect().toSeq
+    val convert = SnowflakeDataWriter.converter(format, s, p, json)
+    df.queryExecution.toRdd.map(_.copy()).collect().toSeq
       .map(r => convert(toRow(r).asInstanceOf[Row]))
-
-    assert(v2 == v1)
   }
 
-  test("CSV lines match the DSv1 writer") {
-    compare(SupportedFormat.CSV, params())
+  // An array is written as its Scala toString, which differs between Scala versions
+  private val csvSchema = StructType(schema.filterNot(_.name == "TAGS"))
+
+  // The CSV timestamp is in the JVM's time zone
+  private def csvTimestamp(t: Timestamp): String = Conversions.formatTimestamp(t)
+
+  test("CSV lines") {
+    assert(lines(SupportedFormat.CSV, params(), csvSchema) == Seq(
+      s"""1|"plain"|1.50|${csvTimestamp(ts)}|2025-12-01|AQID|true""",
+      "2|\"pipe | \"\"quote\"\"\nnewline\"|||||",
+      s"""|"  trim me  "|-0.01|${csvTimestamp(epoch)}|1970-01-01||false"""))
   }
 
-  test("CSV lines match the DSv1 writer with trim_space") {
-    compare(SupportedFormat.CSV, params("trim_space" -> "true"))
+  test("CSV lines with trim_space") {
+    assert(lines(SupportedFormat.CSV, params("trim_space" -> "true"), csvSchema)(2) ==
+      s"""|"trim me"|-0.01|${csvTimestamp(epoch)}|1970-01-01||false""")
   }
 
-  test("JSON lines match the DSv1 writer") {
-    compare(SupportedFormat.JSON, params())
+  test("JSON lines") {
+    assert(lines(SupportedFormat.JSON, params(), schema) == Seq(
+      """{"ID":1,"NAME":"plain","PRICE":1.50,"TS":"2025-12-01T10:11:12.345Z",""" +
+        """"D":"2025-12-01","BIN":"AQID","TAGS":["a","b"],"FLAG":true}""",
+      """{"ID":2,"NAME":"pipe | \"quote\"\nnewline","BIN":""}""",
+      """{"NAME":"  trim me  ","PRICE":-0.01,"TS":"1970-01-01T00:00:00.000Z",""" +
+        """"D":"1970-01-01","BIN":"","TAGS":[],"FLAG":false}"""))
   }
 
   test("column map keeps the mapped input columns in map order") {
     val p = params("columnmap" -> "Map(NAME -> C1, id -> C2)")
-    assert(DefaultSnowflakeWriter.columnMapIndices(schema, p).map(_.toSeq).contains(Seq(1, 0)))
-    assert(DefaultSnowflakeWriter.columnMapIndices(schema, params()).isEmpty)
+    assert(SnowflakeWriteFormat.columnMapIndices(schema, p).map(_.toSeq).contains(Seq(1, 0)))
+    assert(SnowflakeWriteFormat.columnMapIndices(schema, params()).isEmpty)
     intercept[IllegalArgumentException](
-      DefaultSnowflakeWriter.columnMapIndices(schema, params("columnmap" -> "Map(NOPE -> C1)")))
+      SnowflakeWriteFormat.columnMapIndices(schema, params("columnmap" -> "Map(NOPE -> C1)")))
   }
 
   test("spilled rows read back unchanged") {

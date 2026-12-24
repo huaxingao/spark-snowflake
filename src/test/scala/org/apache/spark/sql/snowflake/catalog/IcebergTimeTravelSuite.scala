@@ -20,7 +20,7 @@ import java.time.{LocalDateTime, ZoneId}
 import net.snowflake.spark.snowflake.{DefaultSource, Parameters}
 import net.snowflake.spark.snowflake.v2.{SnowflakeScan, SnowflakeV2}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.connector.catalog.{SupportsRead, TableCapability}
 import org.apache.spark.sql.connector.read.SupportsPushDownFilters
 import org.apache.spark.sql.connector.write.LogicalWriteInfo
 import org.apache.spark.sql.snowflake.catalog.IcebergTimeTravel._
@@ -443,9 +443,12 @@ class IcebergTimeTravelSuite extends AnyFunSuite with LocalSparkSuite {
     intercept[UnsupportedOperationException](write(stubbed(Branch("x")).table))
   }
 
-  test("the Snowflake data source itself is unchanged") {
-    val plain = new DefaultSource().createRelation(
-      spark.sqlContext, Map("dbtable" -> "T", "branch" -> "x") ++ creds, schema)
-    assert(plain.getClass.getSimpleName == "SnowflakeRelation")
+  test("the Snowflake data source doesn't read time travel options") {
+    val options = Map("dbtable" -> "T", "branch" -> "x") ++ creds
+    val table = new DefaultSource().getTable(schema, Array.empty, options.asJava)
+    val scan = table.asInstanceOf[SupportsRead]
+      .newScanBuilder(new CaseInsensitiveStringMap(options.asJava)).build()
+    assert(scan.asInstanceOf[SnowflakeScan].statement.statementString ==
+      "SELECT \"ID\" FROM identifier(?)(Some(T))")
   }
 }

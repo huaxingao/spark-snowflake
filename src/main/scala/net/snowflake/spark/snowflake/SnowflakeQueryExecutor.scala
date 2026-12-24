@@ -45,8 +45,7 @@ private[snowflake] case class UnloadQueryResult(
 )
 
 /**
- * Runs a read query on the driver. Shared by the DSv1 relation and the DSv2 scan, which only
- * differ in how they turn the result into partitions.
+ * Runs a read query on the driver for the DSv2 scan, which turns the result into partitions.
  */
 private[snowflake] object SnowflakeQueryExecutor {
 

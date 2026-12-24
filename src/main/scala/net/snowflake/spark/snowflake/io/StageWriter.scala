@@ -24,7 +24,6 @@ import net.snowflake.spark.snowflake._
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
 import net.snowflake.spark.snowflake.DefaultJDBCWrapper.DataBaseOperations
 import net.snowflake.spark.snowflake.test.{TestHook, TestHookFlag}
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.types.{BinaryType, StructType, TimestampType}
 import org.apache.spark.sql.{SQLContext, SaveMode}
 import org.slf4j.LoggerFactory
@@ -192,40 +191,6 @@ private[io] object StageWriter {
   private[io] val log = LoggerFactory.getLogger(getClass)
 
   private val DEFAULT_TIMESTAMP_FORMAT: String = "TZHTZM YYYY-MM-DD HH24:MI:SS.FF9"
-
-  def writeToStage(sqlContext: SQLContext,
-                   rdd: RDD[Any],
-                   schema: StructType,
-                   saveMode: SaveMode,
-                   params: MergedParameters,
-                   format: SupportedFormat): Unit = {
-    if (params.table.isEmpty) {
-      throw new IllegalArgumentException(
-        "For save operations you must specify a Snowflake table name with the 'dbtable' parameter"
-      )
-    }
-    val prologueSql = Utils.genPrologueSql(params)
-    log.debug(prologueSql.toString)
-
-    val conn = DefaultJDBCWrapper.getConnector(params)
-
-    try {
-      prologueSql.foreach(x => x.execute(params.bindVariableEnabled)(conn))
-
-      val (storage, stage) = CloudStorageOperations.createStorageClient(
-        params, conn, tempStage = true, params.snowflakeStage, "load")
-
-      val startTime = System.currentTimeMillis()
-      val fileUploadResults = storage.upload(rdd, format, schema, None)
-
-      loadUploadedFiles(sqlContext, conn, schema, saveMode, params, stage, format,
-        fileUploadResults, startTime)
-    } finally {
-      SnowflakeTelemetry.send(conn.getTelemetry)
-      conn.close()
-    }
-
-  }
 
   /**
    * Loads files already uploaded to the temp stage into the target table. The stage is

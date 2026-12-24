@@ -24,7 +24,8 @@ import net.snowflake.spark.snowflake.DefaultJDBCWrapper.DataBaseOperations
 import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake.io.{CloudStorage, CloudStorageOperations, FileUploadResult, StageUploadContext, SupportedFormat}
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
-import org.apache.spark.sql.{Row, SaveMode, SparkSession}
+import org.apache.spark.TaskContext
+import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.connector.write._
 import org.apache.spark.sql.snowflake.SnowflakeV2SparkUtils
@@ -32,11 +33,11 @@ import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
 
 import scala.util.Random
+import scala.util.control.NonFatal
 
 /**
  * A DSv2 write to the dbtable of `params`. INSERT OVERWRITE truncates first; what an overwrite
- * does to the table (truncate in place, or load a staging table and swap it in) follows `params`,
- * as on the DSv1 path.
+ * does to the table (truncate in place, or load a staging table and swap it in) follows `params`.
  *
  * @param tableName the table name shown in plans
  */
@@ -54,34 +55,37 @@ class SnowflakeWriteBuilder(
     this
   }
 
-  override def build(): Write =
-    new SnowflakeWrite(tableName, params, dataSchema, truncateFirst, jdbcWrapper)
+  override def build(): Write = new SnowflakeWrite(tableName, params, dataSchema,
+    if (truncateFirst) SaveMode.Overwrite else SaveMode.Append, jdbcWrapper)
 }
 
 class SnowflakeWrite(
     tableName: String,
     params: MergedParameters,
     dataSchema: StructType,
-    truncateFirst: Boolean,
+    saveMode: SaveMode,
     jdbcWrapper: JDBCWrapper)
   extends Write {
 
-  override def description(): String =
-    s"SnowflakeWrite $tableName (${if (truncateFirst) "truncate and load" else "append"})"
+  override def description(): String = s"SnowflakeWrite $tableName (${
+    if (saveMode == SaveMode.Overwrite) "truncate and load" else "append"})"
 
   override def toBatch: BatchWrite =
-    new SnowflakeBatchWrite(params, dataSchema, truncateFirst, jdbcWrapper)
+    new SnowflakeBatchWrite(params, dataSchema, saveMode, jdbcWrapper)
 }
 
 /**
  * Tasks upload their rows to a temp stage; commit loads the uploaded files into the table with
  * COPY INTO. The temp stage belongs to the session that created it, so the driver keeps that
  * connection open from createBatchWriterFactory until commit or abort.
+ *
+ * @param saveMode Append or Overwrite from Spark's DSv2 write; any mode from DefaultSource's save,
+ *                 which COPY INTO and the table creation follow as they always have
  */
 class SnowflakeBatchWrite(
     params: MergedParameters,
     dataSchema: StructType,
-    truncateFirst: Boolean,
+    saveMode: SaveMode,
     jdbcWrapper: JDBCWrapper)
   extends BatchWrite {
 
@@ -93,13 +97,16 @@ class SnowflakeBatchWrite(
   @volatile private var state: Option[DriverState] = None
 
   override def createBatchWriterFactory(info: PhysicalWriteInfo): DataWriterFactory = {
-    val writer = new SnowflakeWriter(jdbcWrapper)
-    val format = writer.prepareWrite(dataSchema, params)
-    val columnIndices = writer.columnMapIndices(dataSchema, params)
+    if (params.table.isEmpty) {
+      throw new IllegalArgumentException(
+        "For save operations you must specify a Snowflake table name with the 'dbtable' parameter")
+    }
+    val format = SnowflakeWriteFormat.prepareWrite(dataSchema, params, jdbcWrapper)
+    val columnIndices = SnowflakeWriteFormat.columnMapIndices(dataSchema, params)
     val projected = columnIndices.fold(dataSchema)(ix => StructType(ix.map(dataSchema(_))))
     val uploadSchema =
       if (format == SupportedFormat.PARQUET) {
-        writer.mapColumn(projected, params, snowflakeStyle = true)
+        SnowflakeWriteFormat.mapColumn(projected, params, snowflakeStyle = true)
       } else {
         projected
       }
@@ -127,8 +134,7 @@ class SnowflakeBatchWrite(
     try {
       val results = messages.collect { case m: SnowflakeWriterCommitMessage => m.result }.toList
       net.snowflake.spark.snowflake.io.loadUploadedFiles(
-        SparkSession.active.sqlContext, s.conn, s.uploadSchema,
-        if (truncateFirst) SaveMode.Overwrite else SaveMode.Append,
+        SparkSession.active.sqlContext, s.conn, s.uploadSchema, saveMode,
         params, s.stage, s.format, results, s.startTime)
     } finally {
       close(s)
@@ -143,6 +149,48 @@ class SnowflakeBatchWrite(
   private def close(s: DriverState): Unit = {
     state = None
     try SnowflakeTelemetry.send(s.conn.getTelemetry) finally s.conn.close()
+  }
+}
+
+object SnowflakeBatchWrite {
+
+  /**
+   * Writes `data` with the DSv2 write itself, for writes Spark doesn't plan as DSv2 writes:
+   * DefaultSource's save with its save mode, and inserts into a table created with USING
+   * snowflake. Runs the job as Spark's DSv2 write does: each task writes and commits its rows,
+   * then the driver commits, or aborts if any task fails.
+   */
+  private[snowflake] def run(
+      data: DataFrame, params: MergedParameters, saveMode: SaveMode, jdbcWrapper: JDBCWrapper)
+  : Unit = {
+    val batch = new SnowflakeBatchWrite(params, data.schema, saveMode, jdbcWrapper)
+    // Without partitions nothing is uploaded, and commit follows skip_write_when_writing_empty_
+    // dataframe: it skips COPY INTO, or still creates or overwrites the table
+    val rdd = data.queryExecution.toRdd
+    val factory = batch.createBatchWriterFactory(new PhysicalWriteInfo {
+      override def numPartitions(): Int = rdd.partitions.length
+    })
+    val messages = try {
+      data.sparkSession.sparkContext.runJob(rdd,
+        (context: TaskContext, partition: Iterator[InternalRow]) => {
+          val writer = factory.createWriter(context.partitionId(), context.taskAttemptId())
+          try {
+            partition.foreach(writer.write)
+            writer.commit()
+          } catch {
+            case th: Throwable =>
+              try writer.abort() catch { case NonFatal(e) => th.addSuppressed(e) }
+              throw th
+          } finally {
+            writer.close()
+          }
+        })
+    } catch {
+      case th: Throwable =>
+        batch.abort(Array.empty)
+        throw th
+    }
+    batch.commit(messages)
   }
 }
 
@@ -178,7 +226,7 @@ class SnowflakeDataWriter(factory: SnowflakeDataWriterFactory, partitionId: Int)
   private val jsonWriter = context.format match {
     case SupportedFormat.JSON =>
       Some(new SnowflakeV2SparkUtils.JsonRowWriter(
-        DefaultSnowflakeWriter.prepareSchemaForJson(projectedSchema), timeZoneId))
+        SnowflakeWriteFormat.prepareSchemaForJson(projectedSchema), timeZoneId))
     case _ => None
   }
   private val convert =
@@ -206,7 +254,7 @@ class SnowflakeDataWriter(factory: SnowflakeDataWriterFactory, partitionId: Int)
 object SnowflakeDataWriter {
   /**
    * Converts a row to what the upload of format expects: a CSV or JSON line, or the row itself
-   * for Parquet. Matches SnowflakeWriter.dataFrameToRDD on the DSv1 path.
+   * for Parquet.
    */
   private[snowflake] def converter(
       format: SupportedFormat,
@@ -214,11 +262,11 @@ object SnowflakeDataWriter {
       params: MergedParameters,
       jsonWriter: Option[SnowflakeV2SparkUtils.JsonRowWriter]): Row => Any = format match {
     case SupportedFormat.CSV =>
-      val functions = DefaultSnowflakeWriter.genConversionFunctions(schema, params)
+      val functions = SnowflakeWriteFormat.genConversionFunctions(schema, params)
       row => row.toSeq.zip(functions).map { case (element, func) => func(element) }.mkString("|")
     case SupportedFormat.JSON =>
-      val jsonSchema = DefaultSnowflakeWriter.prepareSchemaForJson(schema)
-      val functions = DefaultSnowflakeWriter.genConversionFunctionsForJson(schema, params)
+      val jsonSchema = SnowflakeWriteFormat.prepareSchemaForJson(schema)
+      val functions = SnowflakeWriteFormat.genConversionFunctionsForJson(schema, params)
       val toInternal = CatalystTypeConverters.createToCatalystConverter(jsonSchema)
       val json = jsonWriter.getOrElse(
         throw new IllegalArgumentException("JSON conversion needs a JsonRowWriter"))

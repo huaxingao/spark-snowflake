@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
+import org.slf4j.LoggerFactory
 
 /**
  * A DSv2 scan of what `params` reads: its dbtable, or its query as a subquery, as for the DSv1
@@ -60,6 +61,12 @@ class SnowflakeScanBuilder(
       filter.references.forall(columns) &&
         FilterPushdown.buildFilterStatement(
           fullSchema, filter, params.keepOriginalColumnNameCase).isDefined)
+    val ansiEnabled = SparkSession.active.conf.getOption("spark.sql.ansi.enabled")
+      .exists(_.equalsIgnoreCase("true"))
+    if (supported.nonEmpty && ansiEnabled) {
+      SnowflakeScanBuilder.log.warn("Push-down operation has not been verified in ANSI mode, " +
+        "there may be some minor differences between pushed logic and non-pushed.")
+    }
     pushed = supported
     unsupported
   }
@@ -72,10 +79,14 @@ class SnowflakeScanBuilder(
   }
 
   override def build(): Scan = {
-    // A scan without columns (e.g. count(*)) still reads every column, as the DSv1 relation does
+    // A scan without columns (e.g. count(*)) still reads every column
     val readSchema = requiredSchema.filter(_.nonEmpty).getOrElse(fullSchema)
     SnowflakeScan(tableName, params, fullSchema, readSchema, pushed, limit)
   }
+}
+
+private object SnowflakeScanBuilder {
+  private val log = LoggerFactory.getLogger(classOf[SnowflakeScanBuilder])
 }
 
 case class SnowflakeScan(

@@ -7,7 +7,6 @@ import net.snowflake.spark.snowflake.Parameters.MergedParameters
 import net.snowflake.spark.snowflake._
 import net.snowflake.spark.snowflake.io.SupportedFormat.SupportedFormat
 import net.snowflake.spark.snowflake.DefaultJDBCWrapper.DataBaseOperations
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SQLContext
 import org.slf4j.{Logger, LoggerFactory}
 import scala.language.postfixOps
@@ -17,15 +16,6 @@ private[snowflake] object StageReader {
 
   private val mapper: ObjectMapper = new ObjectMapper()
   private val logger: Logger = LoggerFactory.getLogger(this.getClass)
-
-  def readFromStage(sqlContext: SQLContext,
-                    params: MergedParameters,
-                    statement: SnowflakeSQLStatement,
-                    format: SupportedFormat): RDD[String] = {
-    val source = unloadToStage(sqlContext, params, statement, format)
-    new SnowflakeRDD(sqlContext.sparkContext, source.fileNames, format,
-      source.downloadFile, source.expectedPartitionCount)
-  }
 
   /** Runs COPY INTO a temp stage location and returns the unloaded files. */
   def unloadToStage(sqlContext: SQLContext,

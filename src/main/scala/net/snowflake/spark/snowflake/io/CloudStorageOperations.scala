@@ -588,13 +588,6 @@ sealed trait CloudStorage {
              compress: Boolean): OutputStream =
     createUploadStream(fileName, dir, compress, getStageInfo(isWrite = true)._1)
 
-  def upload(data: RDD[Any],
-             format: SupportedFormat = SupportedFormat.CSV,
-             schema: StructType,
-             dir: Option[String],
-             compress: Boolean = true): List[FileUploadResult] =
-    uploadRDD(data, format, schema, dir, compress, getStageInfo(isWrite = true)._1)
-
   private[io] def checkUploadMetadata(storageInfo: Option[Map[String, String]],
                                       fileTransferMetadata: Option[SnowflakeFileTransferMetadata]
                                      ): Unit = {
@@ -836,59 +829,6 @@ sealed trait CloudStorage {
          |""".stripMargin.filter(_ >= ' '))
 
     new SingleElementIterator(new FileUploadResult(s"$directory/$fileName", dataSize, rowCount))
-  }
-
-  protected def uploadRDD(data: RDD[Any],
-                          format: SupportedFormat = SupportedFormat.CSV,
-                          schema: StructType,
-                          dir: Option[String],
-                          compress: Boolean = true,
-                          storageInfo: Map[String, String]): List[FileUploadResult] = {
-
-    val directory: String =
-      dir match {
-        case Some(str: String) => str
-        case None => Random.alphanumeric take 10 mkString ""
-      }
-
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-         | Begin to process and upload data for ${data.getNumPartitions}
-         | partitions: directory=$directory ${format.toString} $compress
-         |""".stripMargin.filter(_ >= ' '))
-
-    // 1. Avro Schema is not serializable in Spark 3.1.1.
-    // 2. Somehow, the Avro Schema can be created only one time with Schema builder.
-    // Therefore, if we create schema in the mapPartition function, we will get some error.
-    // e.g. cannot process decimal data.
-    // Alternatively, we create schema only one time here, and serialize the Json string to
-    // each partition, and then deserialize the Json string to avro schema in the partition.
-    if (format == SupportedFormat.PARQUET) {
-      this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
-    }
-
-    // Some explain for newbies on spark connector:
-    // Bellow code is executed in distributed by spark FRAMEWORK
-    // 1. The master node executes "data.mapPartitionsWithIndex()"
-    // 2. Code snippet for CASE clause is executed by distributed worker nodes
-    val fileUploadResults = data.mapPartitionsWithIndex {
-      case (index, rows) =>
-        ///////////////////////////////////////////////////////////////////////
-        // Begin code snippet to be executed on worker
-        ///////////////////////////////////////////////////////////////////////
-
-        // Log system configuration if not yet.
-        SparkConnectorContext.recordConfig()
-
-        // Convert and upload the partition with the StorageInfo
-        uploadPartition(rows, format, schema, compress, directory, index, Some(storageInfo), None)
-
-      ///////////////////////////////////////////////////////////////////////
-      // End code snippet to be executed on worker
-      ///////////////////////////////////////////////////////////////////////
-    }
-
-    fileUploadResults.collect().toList
   }
 
   // Implement retry logic when download fails and finish the file download.
@@ -1890,82 +1830,6 @@ case class InternalGcsStorage(override protected val param: MergedParameters,
       fileCount, index, startTime, useDownScopedToken)
 
     result.toList
-  }
-
-  // The RDD upload on GCS is different to AWS and Azure
-  // so override it separately.
-  override def upload(data: RDD[Any],
-                      format: SupportedFormat = SupportedFormat.CSV,
-                      schema: StructType,
-                      dir: Option[String],
-                      compress: Boolean = true): List[FileUploadResult] = {
-
-    val directory: String =
-      dir match {
-        case Some(str: String) => str
-        case None => Random.alphanumeric take 10 mkString ""
-      }
-
-    val startTime = System.currentTimeMillis()
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-         | Begin to process and upload data for ${data.getNumPartitions}
-         | partitions: directory=$directory ${format.toString} $compress
-         |""".stripMargin.filter(_ >= ' '))
-
-    // Generate one pre-signed for each partition.
-    val metadatas = generateFileTransferMetadatas(
-      format, compress, directory, data.getNumPartitions)
-
-    // If the partition count is 0, no metadata is created.
-    val oneMetadataPerFile = metadatas.nonEmpty && metadatas.head.isForOneFile
-
-    // 1. Avro Schema is not serializable in Spark 3.1.1.
-    // 2. Somehow, the Avro Schema can be created only one time with Schema builder.
-    // Therefore, if we create schema in the mapPartition function, we will get some error.
-    // e.g. cannot process decimal data.
-    // Alternatively, we create schema only one time here, and serialize the Json string to
-    // each partition, and then deserialize the Json string to avro schema in the partition.
-    if (format == SupportedFormat.PARQUET) {
-      this.avroSchema = Some(io.ParquetUtils.convertStructToAvro(schema).toString())
-    }
-
-    // Some explain for newbies on spark connector:
-    // Bellow code is executed in distributed by spark FRAMEWORK
-    // 1. The master node executes "data.mapPartitionsWithIndex()"
-    // 2. Code snippet for CASE clause is executed by distributed worker nodes
-    val fileUploadResults = data.mapPartitionsWithIndex {
-      case (index, rows) =>
-        ///////////////////////////////////////////////////////////////////////
-        // Begin code snippet to executed on worker
-        ///////////////////////////////////////////////////////////////////////
-
-        // Log system configuration if not yet.
-        SparkConnectorContext.recordConfig()
-
-        // Get file transfer metadata object
-        val metadata = if (oneMetadataPerFile) {
-          metadatas(index)
-        } else {
-          metadatas.head
-        }
-        // Convert and upload the partition with the file transfer metadata
-        uploadPartition(rows, format, schema, compress, directory, index, None, Some(metadata))
-
-      ///////////////////////////////////////////////////////////////////////
-      // End code snippet to executed on worker
-      ///////////////////////////////////////////////////////////////////////
-    }
-
-    val result = fileUploadResults.collect().toList
-
-    val endTime = System.currentTimeMillis()
-    CloudStorageOperations.log.info(
-      s"""${SnowflakeResultSetRDD.MASTER_LOG_PREFIX}:
-         | Finish uploading data for ${data.getNumPartitions} partitions in
-         | ${Utils.getTimeString(endTime - startTime)}.
-         |""".stripMargin.filter(_ >= ' '))
-    result
   }
 
   override private[snowflake] def prepareUpload(partitionCount: Int,
